@@ -1,0 +1,6 @@
+.token
+state.json
+state.json.tmp
+bot.log
+__pycache__/
+*.pyc
