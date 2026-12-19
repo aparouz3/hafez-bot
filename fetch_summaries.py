@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Add Ganjoor poemSummary (with AI flag) to existing corpora and drop tafsir."""
+"""Add Ganjoor poemSummary (with AI flag) to existing corpora (keeps tafsir)."""
 import concurrent.futures as cf
 import json
 import os
@@ -67,7 +67,6 @@ def main():
                     print("fetched", done, "/", len(missing), flush=True)
         for path, data in corpora.items():
             for p in data:
-                p.pop("tafsir", None)
                 p.setdefault("summary", "")
                 p.setdefault("summary_ai", False)
             tmp = path + ".tmp"

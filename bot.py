@@ -277,6 +277,25 @@ def summary_html(poem, source="hafez"):
     return body
 
 
+def tafsir_html(poem, source="hafez"):
+    """Old Hafez tafsir for a replied-to fal (not the Ganjoor AI summary)."""
+    tafsir = (poem.get("tafsir") or "").strip()
+    if not tafsir:
+        return ""
+    if source == "molana":
+        label = "🪶 <b>تفسیر فال مولانا</b>"
+        link_label = "دیوان شمس مولانا، گنجور"
+    else:
+        label = "🔮 <b>تفسیر فال حافظ</b>"
+        link_label = "دیوان حافظ، گنجور"
+    url = poem.get("url") or "https://ganjoor.net/hafez"
+    body = (f"📖 <b>تفسیر فال:</b>\n{label}\n<i>{html_esc(poem['title'])}</i>\n\n"
+            f"{html_esc(tafsir)}\n\n— <a href=\"{url}\">{link_label}</a>")
+    if len(body) > MAX_MSG:
+        body = body[: MAX_MSG - 1] + "…"
+    return body
+
+
 def fal_html(poem, source="hafez", extra=""):
     """Formatted fal text (HTML parse mode). Long poems are truncated, date/link kept."""
     text = html_esc(poem["text"])
@@ -841,7 +860,7 @@ class Bot:
         return None
 
     def reply_fal_summary(self, chat_id, msg, kind="private"):
-        """If msg replies to a bot fal, send that same fal's summary."""
+        """If msg replies to a bot fal, send its tafsir (keywords) or summary."""
         reply = msg.get("reply_to_message") or {}
         if not reply:
             return False
@@ -857,13 +876,23 @@ class Bot:
         if not found:
             return False
         poem, source = found
-        body = summary_html(poem, source)
-        if not body:
-            body = ("📖 <b>همین فال</b>\n"
-                    "برای این فال خلاصه‌ای در گنجور ثبت نشده است.")
+        text = msg.get("text") or msg.get("caption") or ""
+        wants_tafsir = any(k in text for k in ("تفسیر", "تعبیر", "تفسير", "تعبير"))
+        if wants_tafsir:
+            body = tafsir_html(poem, source)
+            if not body:
+                body = ("📖 <b>تفسیر فال</b>\n"
+                        "برای این فال تفسیری ثبت نشده است.")
+            label = "tafsir"
+        else:
+            body = summary_html(poem, source)
+            if not body:
+                body = ("📖 <b>همین فال</b>\n"
+                        "برای این فال خلاصه‌ای در گنجور ثبت نشده است.")
+            label = "summary"
         self.send_note(chat_id, msg.get("message_id"), body)
-        log.info("summary sent chat=%s reply_to=%s poem=%s source=%s kind=%s",
-                 chat_id, reply.get("message_id"), poem.get("id"), source, kind)
+        log.info("%s sent chat=%s reply_to=%s poem=%s source=%s kind=%s",
+                 label, chat_id, reply.get("message_id"), poem.get("id"), source, kind)
         return True
 
     # ---- startup
@@ -996,7 +1025,7 @@ class Bot:
                 hint = "\n/stats — آمار استفاده و حضور\n/reactions — لیست ری‌اکشن‌ها (فقط مالک)" if sender.get("id") in OWNER_IDS else ""
                 self.tg.call("sendMessage", chat_id=chat_id,
                              text="برای گرفتن فال، هر پیامی بفرست یا /Hafez را بزن.\n"
-                                  "ریپلای روی پیام فال = خلاصهٔ همان فال\n"
+                                  "ریپلای روی پیام فال با «تفسیر/تعبیر» = تفسیر همان فال؛ ریپلای دیگر = خلاصهٔ همان فال\n"
                                   "/molana — فال مولانا (دیوان شمس)\n"
                                   "بنویس «شمارش معکوس» — تا یلدا، نوروز و ۹ اسفند؛ در گروه لیست مخصوص هم دارد:\n"
                                   "  /countdown add تولد علی ۱۲ خرداد · /countdown list · /countdown del ۱ · /countdown clear\n"
