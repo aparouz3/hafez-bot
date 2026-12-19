@@ -372,7 +372,7 @@ class Telegram:
         # long poll: server-side timeout 50s, socket timeout 90s
         return self.call(
             "getUpdates", timeout=50, offset=offset, limit=50,
-            allowed_updates=["message", "inline_query", "guest_message", "my_chat_member"],
+            allowed_updates=["message", "callback_query", "inline_query", "guest_message", "my_chat_member"],
         )
 
 
@@ -402,6 +402,7 @@ class Stats:
         d.setdefault("users", {})
         d.setdefault("chats", {})
         d.setdefault("daily", {})
+        d.setdefault("blocked", {})
         t = d.setdefault("totals", {})
         for k in ("fal", "private", "group", "inline", "guest"):
             t.setdefault(k, 0)
@@ -548,6 +549,23 @@ class Stats:
         if not msg_id:
             return None
         return (self.data.get("fal_msgs") or {}).get(f"{chat_id}:{msg_id}")
+
+    def is_blocked(self, uid):
+        return bool(uid) and str(uid) in (self.data.get("blocked") or {})
+
+    def block_user(self, uid, name="", username="", by=None):
+        b = self.data.setdefault("blocked", {})
+        b[str(uid)] = {"name": name or "", "username": username or "",
+                       "by": by, "at": int(time.time())}
+        self.save()
+
+    def unblock_user(self, uid):
+        b = self.data.get("blocked") or {}
+        rec = b.pop(str(uid), None)
+        if rec is not None:
+            self.data["blocked"] = b
+            self.save()
+        return rec
 
 
 # ---------------------------------------------------------------- bot
@@ -990,6 +1008,8 @@ class Bot:
     def handle(self, upd):
         if "message" in upd:
             self.on_message(upd["message"])
+        elif "callback_query" in upd:
+            self.on_callback(upd["callback_query"])
         elif "guest_message" in upd:
             self.on_guest(upd["guest_message"])
         elif "inline_query" in upd:
@@ -1005,6 +1025,9 @@ class Bot:
         log.info("msg chat=%s type=%s from=%s text=%r", chat_id, chat_type,
                  (msg.get("from") or {}).get("id"), (text or "")[:80])
         sender = msg.get("from") or {}
+        if self.user_blocked(sender):
+            log.info("blocked user ignored chat=%s uid=%s", chat_id, sender.get("id"))
+            return
         if chat_type == "private":
             cmd = ((text or "").strip().split() or [""])[0].split("@")[0].lower()
             if cmd == "/reactions" or cmd == "/reaction" or cmd == "/ری‌اکشن":
@@ -1021,8 +1044,14 @@ class Bot:
                     self.tg.call("sendMessage", chat_id=chat_id,
                                  text="این دستور فقط برای مالک ربات است.")
                 return
+            if (cmd in ("/admin", "/panel", "/پنل", "/مدیریت", "/پنل_مدیریت",
+                        "/ban", "/unban", "/blocked", "/بلاک", "/مسدود",
+                        "/آنبلاک", "/رفع_مسدودی", "/آزاد", "/مسدودها")
+                    or "پنل مدیریت" in (text or "")):
+                self.handle_admin_command(chat_id, text, sender, msg)
+                return
             if text.startswith("/help"):
-                hint = "\n/stats — آمار استفاده و حضور\n/reactions — لیست ری‌اکشن‌ها (فقط مالک)" if sender.get("id") in OWNER_IDS else ""
+                hint = "\n/stats — آمار استفاده و حضور\n/admin — پنل مدیریت و مسدود کردن کاربر\n/reactions — لیست ری‌اکشن‌ها (فقط مالک)" if sender.get("id") in OWNER_IDS else ""
                 self.tg.call("sendMessage", chat_id=chat_id,
                              text="برای گرفتن فال، هر پیامی بفرست یا /Hafez را بزن.\n"
                                   "ریپلای روی پیام فال با «تفسیر/تعبیر» = تفسیر همان فال؛ ریپلای دیگر = خلاصهٔ همان فال\n"
@@ -1091,6 +1120,9 @@ class Bot:
         if not qid:
             log.warning("guest_message without guest_query_id: %s", json.dumps(msg, ensure_ascii=False)[:500])
             return
+        if self.user_blocked(msg.get("from")):
+            log.info("blocked guest ignored uid=%s", (msg.get("from") or {}).get("id"))
+            return
         chat = msg.get("chat") or {}
         gtext = msg.get("query") or msg.get("text") or ""
         if "شمارش معکوس" in gtext:
@@ -1124,6 +1156,14 @@ class Bot:
             log.exception("stats guest failed")
 
     def on_inline(self, q):
+        if self.user_blocked(q.get("from")):
+            try:
+                self.tg.call("answerInlineQuery", inline_query_id=q["id"], results=[],
+                             cache_time=0, is_personal=True)
+            except TelegramError as e:
+                log.warning("blocked inline answer failed: %s", e)
+            log.info("blocked inline ignored uid=%s", (q.get("from") or {}).get("id"))
+            return
         qtext = q.get("query") or ""
         if "شمارش معکوس" in qtext:
             result = {
@@ -1249,6 +1289,214 @@ class Bot:
         if reply_to:
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         self.tg.call("sendMessage", **params)
+
+    # ---- admin panel / blocking
+    def user_blocked(self, user):
+        uid = (user or {}).get("id")
+        return bool(uid) and uid not in OWNER_IDS and self.stats.is_blocked(uid)
+
+    def admin_rows(self):
+        users = self.stats.data.get("users") or {}
+        blocked = self.stats.data.get("blocked") or {}
+        ids = set(users) | set(blocked)
+        rows = []
+        for uid in ids:
+            u = users.get(uid) or {}
+            b = blocked.get(uid) or {}
+            rows.append({
+                "id": uid,
+                "name": b.get("name") or u.get("name") or "?",
+                "username": b.get("username") or u.get("username") or "",
+                "fales": int(u.get("fales") or 0),
+                "last": float(u.get("last") or 0),
+                "blocked": uid in blocked,
+            })
+        rows.sort(key=lambda r: (r["blocked"], -r["last"], -r["fales"]))
+        return rows
+
+    def admin_panel(self, page=0):
+        rows = self.admin_rows()
+        per_page = 8
+        pages = max(1, (len(rows) + per_page - 1) // per_page)
+        page = max(0, min(page, pages - 1))
+        chunk = rows[page * per_page:(page + 1) * per_page]
+        nblocked = sum(1 for r in rows if r["blocked"])
+        text = (f"🛠 <b>پنل مدیریت</b>\n"
+                f"👥 کاربران: <b>{len(rows)}</b> — 🚫 مسدود: <b>{nblocked}</b>\n"
+                f"📄 صفحه {fa_digits(page + 1)} از {fa_digits(pages)}\n\n"
+                "برای مسدود/آزاد کردن روی دکمهٔ کاربر بزن:")
+        keyboard = []
+        for r in chunk:
+            nm = r["name"] or "?"
+            if r["username"]:
+                nm += f" (@{r['username']})"
+            nm = nm[:34]
+            icon = "✅" if r["blocked"] else "🚫"
+            act = "unban" if r["blocked"] else "ban"
+            label = f"{icon} {nm}"
+            if r["fales"]:
+                label += f" — {fa_digits(r['fales'])} فال"
+            keyboard.append([{"text": label, "callback_data": f"adm:{act}:{r['id']}:{page}"}])
+        if not chunk:
+            text += "\n\nهنوز کاربری ثبت نشده است."
+        nav = []
+        if page > 0:
+            nav.append({"text": "◀️ قبلی", "callback_data": f"adm:page:{page - 1}"})
+        nav.append({"text": f"{fa_digits(page + 1)}/{fa_digits(pages)}",
+                    "callback_data": f"adm:page:{page}"})
+        if page < pages - 1:
+            nav.append({"text": "بعدی ▶️", "callback_data": f"adm:page:{page + 1}"})
+        keyboard.append(nav)
+        keyboard.append([{"text": "🔄 بروزرسانی", "callback_data": f"adm:page:{page}"}])
+        return text, {"inline_keyboard": keyboard}, page
+
+    def send_admin_panel(self, chat_id, reply_to=None, page=0, edit_message_id=None):
+        text, kb, page = self.admin_panel(page)
+        if edit_message_id:
+            try:
+                self.tg.call("editMessageText", chat_id=chat_id, message_id=edit_message_id,
+                             text=text, parse_mode="HTML",
+                             link_preview_options={"is_disabled": True}, reply_markup=kb)
+                return
+            except TelegramError as e:
+                if "not modified" in (e.desc or "").lower():
+                    return
+                log.warning("edit admin panel failed: %s", e)
+        params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+                  "link_preview_options": {"is_disabled": True}, "reply_markup": kb}
+        if reply_to:
+            params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        res = self.tg.call("sendMessage", **params)
+        log.info("admin panel sent chat=%s page=%s", chat_id, page)
+        return res
+
+    def answer_callback(self, cq_id, text=""):
+        try:
+            self.tg.call("answerCallbackQuery", callback_query_id=cq_id, text=text)
+        except TelegramError as e:
+            log.warning("answerCallbackQuery failed: %s", e)
+
+    def admin_target(self, msg, parts):
+        reply = msg.get("reply_to_message") or {}
+        ru = reply.get("from") or {}
+        if ru.get("id") and ru.get("id") != self.bot_id:
+            return ru["id"]
+        for arg in parts[1:]:
+            arg = (arg or "").strip()
+            if arg.startswith("@"):
+                uname = arg[1:].lower()
+                for uid, u in (self.stats.data.get("users") or {}).items():
+                    if (u.get("username") or "").lower() == uname:
+                        return int(uid)
+            elif arg.lstrip("-").isdigit():
+                return int(arg)
+        return None
+
+    def target_meta(self, uid):
+        u = (self.stats.data.get("users") or {}).get(str(uid)) or {}
+        b = (self.stats.data.get("blocked") or {}).get(str(uid)) or {}
+        return (b.get("name") or u.get("name") or "", b.get("username") or u.get("username") or "")
+
+    def handle_admin_command(self, chat_id, text, sender, msg):
+        parts = (text or "").strip().split()
+        cmd = parts[0].split("@")[0].lower() if parts else ""
+        if sender.get("id") not in OWNER_IDS:
+            self.tg.call("sendMessage", chat_id=chat_id, text="این دستور فقط برای مالک ربات است.")
+            return
+        if cmd in ("/admin", "/panel", "/پنل", "/مدیریت", "/پنل_مدیریت") or "پنل مدیریت" in (text or ""):
+            self.send_admin_panel(chat_id, reply_to=msg.get("message_id"), page=0)
+            return
+        if cmd in ("/ban", "/بلاک", "/مسدود"):
+            uid = self.admin_target(msg, parts)
+            if not uid:
+                self.tg.call("sendMessage", chat_id=chat_id,
+                             text="استفاده: /ban <user_id|@username> یا روی پیام کاربر ریپلای کن.")
+                return
+            if uid in OWNER_IDS:
+                self.tg.call("sendMessage", chat_id=chat_id, text="مالک ربات را نمی‌توان مسدود کرد.")
+                return
+            name, username = self.target_meta(uid)
+            self.stats.block_user(uid, name=name, username=username, by=sender.get("id"))
+            self.tg.call("sendMessage", chat_id=chat_id,
+                         text=f"🚫 کاربر <code>{uid}</code> از خدمات ربات مسدود شد.")
+            return
+        if cmd in ("/unban", "/آنبلاک", "/رفع_مسدودی", "/آزاد"):
+            uid = self.admin_target(msg, parts)
+            if not uid:
+                self.tg.call("sendMessage", chat_id=chat_id,
+                             text="استفاده: /unban <user_id|@username>")
+                return
+            rec = self.stats.unblock_user(uid)
+            self.tg.call("sendMessage", chat_id=chat_id,
+                         text=f"✅ مسدودی کاربر <code>{uid}</code> برداشته شد." if rec else
+                              f"کاربر <code>{uid}</code> مسدود نبود.")
+            return
+        if cmd in ("/blocked", "/مسدودها"):
+            b = self.stats.data.get("blocked") or {}
+            if not b:
+                body = "هیچ کاربری مسدود نیست."
+            else:
+                lines = ["🚫 <b>کاربران مسدود</b>", ""]
+                for uid, rec in b.items():
+                    nm = rec.get("name") or "?"
+                    if rec.get("username"):
+                        nm += f" (@{rec['username']})"
+                    lines.append(f"• {html_esc(nm)} — <code>{uid}</code>")
+                body = "\n".join(lines)
+            self.tg.call("sendMessage", chat_id=chat_id, text=body, parse_mode="HTML",
+                         link_preview_options={"is_disabled": True})
+            return
+
+    def on_callback(self, cq):
+        cq_id = cq.get("id")
+        if not cq_id:
+            return
+        data = cq.get("data") or ""
+        sender = cq.get("from") or {}
+        if sender.get("id") not in OWNER_IDS:
+            self.answer_callback(cq_id, "فقط مالک ربات")
+            return
+        parts = data.split(":")
+        if len(parts) < 3 or parts[0] != "adm":
+            self.answer_callback(cq_id, "")
+            return
+        msg = cq.get("message") or {}
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        mid = msg.get("message_id")
+        try:
+            page = int(parts[-1])
+        except (TypeError, ValueError):
+            page = 0
+        action = parts[1]
+        if action == "page":
+            self.answer_callback(cq_id, "")
+            if chat_id and mid:
+                self.send_admin_panel(chat_id, page=page, edit_message_id=mid)
+            return
+        if action in ("ban", "unban") and len(parts) >= 4:
+            uid_text = parts[2]
+            try:
+                uid = int(uid_text)
+            except ValueError:
+                self.answer_callback(cq_id, "شناسه نامعتبر")
+                return
+            if action == "ban":
+                if uid in OWNER_IDS:
+                    self.answer_callback(cq_id, "مالک ربات را نمی‌توان مسدود کرد")
+                    return
+                name, username = self.target_meta(uid)
+                self.stats.block_user(uid, name=name, username=username, by=sender.get("id"))
+                self.answer_callback(cq_id, "🚫 مسدود شد")
+                log.info("user %s blocked by %s", uid, sender.get("id"))
+            else:
+                self.stats.unblock_user(uid)
+                self.answer_callback(cq_id, "✅ آزاد شد")
+                log.info("user %s unblocked by %s", uid, sender.get("id"))
+            if chat_id and mid:
+                self.send_admin_panel(chat_id, page=page, edit_message_id=mid)
+            return
+        self.answer_callback(cq_id, "")
 
     # ---- loop
     def run(self):
