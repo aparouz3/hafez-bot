@@ -246,11 +246,41 @@ def first_beyt(poem):
     return "\n".join(lines[:2])
 
 
+def summary_block(poem):
+    """Summary text + AI/non-AI label; empty when Ganjoor has no summary."""
+    summary = (poem.get("summary") or "").strip()
+    if not summary:
+        return ""
+    if poem.get("summary_ai"):
+        label = "🤖 <b>خلاصه (هوش مصنوعی):</b>"
+    else:
+        label = "📝 <b>خلاصه (غیر هوش مصنوعی):</b>"
+    return f"{label}\n{html_esc(summary)}\n\n"
+
+
+def summary_html(poem, source="hafez"):
+    """Standalone summary for a replied-to fal message."""
+    block = summary_block(poem)
+    if not block:
+        return ""
+    if source == "molana":
+        label = "🪶 <b>خلاصهٔ فال مولانا</b>"
+        link_label = "دیوان شمس مولانا، گنجور"
+    else:
+        label = "🔮 <b>خلاصهٔ فال حافظ</b>"
+        link_label = "دیوان حافظ، گنجور"
+    url = poem.get("url") or "https://ganjoor.net/hafez"
+    body = (f"📖 <b>همین فال</b>\n{label}\n<i>{html_esc(poem['title'])}</i>\n\n"
+            f"{block}— <a href=\"{url}\">{link_label}</a>")
+    if len(body) > MAX_MSG:
+        body = body[: MAX_MSG - 1] + "…"
+    return body
+
+
 def fal_html(poem, source="hafez", extra=""):
     """Formatted fal text (HTML parse mode). Long poems are truncated, date/link kept."""
     text = html_esc(poem["text"])
     url = poem.get("url") or "https://ganjoor.net/hafez"
-    summary = (poem.get("summary") or "").strip()
     if source == "molana":
         header = "🪶 <b>فال مولانا (دیوان شمس)</b>\n"
         link_label = "دیوان شمس مولانا، گنجور"
@@ -258,13 +288,7 @@ def fal_html(poem, source="hafez", extra=""):
         header = "🔮 <b>فال حافظ</b>\n"
         link_label = "دیوان حافظ، گنجور"
     head = header + f"<i>{html_esc(poem['title'])}</i>\n\n"
-    tail = ""
-    if summary:
-        if poem.get("summary_ai"):
-            summary_label = "🤖 <b>خلاصه (هوش مصنوعی):</b>"
-        else:
-            summary_label = "📝 <b>خلاصه (غیر هوش مصنوعی):</b>"
-        tail += f"{summary_label}\n{html_esc(summary)}\n\n"
+    tail = summary_block(poem)
     if extra:
         tail += extra + "\n"
     tail += f"🗓 <i>{jalali_today()}</i>\n"
@@ -490,6 +514,22 @@ class Stats:
                 c["first"] = now
         self.save()
 
+    def remember_fal_msg(self, chat_id, msg_id, poem_id, source):
+        """Map a sent fal message to its poem so replies can fetch the same summary."""
+        if not msg_id:
+            return
+        msgs = self.data.setdefault("fal_msgs", {})
+        msgs[f"{chat_id}:{msg_id}"] = {"id": poem_id, "source": source, "t": int(time.time())}
+        if len(msgs) > 5000:
+            keep = sorted(msgs.items(), key=lambda kv: kv[1].get("t", 0))[-4000:]
+            self.data["fal_msgs"] = dict(keep)
+        self.save()
+
+    def fal_msg_of(self, chat_id, msg_id):
+        if not msg_id:
+            return None
+        return (self.data.get("fal_msgs") or {}).get(f"{chat_id}:{msg_id}")
+
 
 # ---------------------------------------------------------------- bot
 
@@ -499,6 +539,7 @@ class Bot:
         self.corpus = corpus
         self.molana = molana
         self.username = None
+        self.bot_id = None
         self.last_by_chat = {}
         self.stats = Stats()
         self.reactions = [r for r in self.stats.data.get("reactions") or [] if r] or list(DEFAULT_REACTIONS)
@@ -766,6 +807,8 @@ class Bot:
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         res = self.tg.call("sendMessage", **params)
         msg_id = res.get("message_id") if isinstance(res, dict) else None
+        if msg_id:
+            self.stats.remember_fal_msg(chat_id, msg_id, poem["id"], source)
         log.info("fal sent chat=%s msg=%s kind=%s source=%s", chat_id, msg_id, kind, source)
         self.react(chat_id, reply_to)
         try:
@@ -775,9 +818,58 @@ class Bot:
             log.exception("stats.record_fal failed")
         return res
 
+    def bot_authored(self, m):
+        if not m or not self.bot_id:
+            return False
+        return ((m.get("from") or {}).get("id") == self.bot_id or
+                (m.get("via_bot") or {}).get("id") == self.bot_id)
+
+    def find_poem_in_text(self, text):
+        """Fallback for old/inline fal messages that predate the message-id map."""
+        text = text or ""
+        if not text:
+            return None
+        pools = [("hafez", self.corpus)]
+        if self.molana:
+            pools.append(("molana", self.molana))
+        for source, corpus in pools:
+            for poem in corpus.poems:
+                title = poem.get("title") or ""
+                first = (poem.get("text") or "").split("\n", 1)[0].strip()
+                if title and title in text and first and first in text:
+                    return poem, source
+        return None
+
+    def reply_fal_summary(self, chat_id, msg, kind="private"):
+        """If msg replies to a bot fal, send that same fal's summary."""
+        reply = msg.get("reply_to_message") or {}
+        if not reply:
+            return False
+        found = None
+        rec = self.stats.fal_msg_of(chat_id, reply.get("message_id"))
+        if rec:
+            corpus = self.molana if (rec.get("source") == "molana" and self.molana) else self.corpus
+            poem = corpus.by_id.get(rec.get("id"))
+            if poem:
+                found = (poem, rec.get("source") or "hafez")
+        if not found and self.bot_authored(reply):
+            found = self.find_poem_in_text(reply.get("text") or reply.get("caption") or "")
+        if not found:
+            return False
+        poem, source = found
+        body = summary_html(poem, source)
+        if not body:
+            body = ("📖 <b>همین فال</b>\n"
+                    "برای این فال خلاصه‌ای در گنجور ثبت نشده است.")
+        self.send_note(chat_id, msg.get("message_id"), body)
+        log.info("summary sent chat=%s reply_to=%s poem=%s source=%s kind=%s",
+                 chat_id, reply.get("message_id"), poem.get("id"), source, kind)
+        return True
+
     # ---- startup
     def setup(self):
         me = self.tg.get_me()
+        self.bot_id = me.get("id")
         self.username = me.get("username")
         log.info("bot @%s id=%s guest=%s inline=%s", self.username, me.get("id"),
                  me.get("supports_guest_queries"), me.get("supports_inline_queries"))
@@ -904,6 +996,7 @@ class Bot:
                 hint = "\n/stats — آمار استفاده و حضور\n/reactions — لیست ری‌اکشن‌ها (فقط مالک)" if sender.get("id") in OWNER_IDS else ""
                 self.tg.call("sendMessage", chat_id=chat_id,
                              text="برای گرفتن فال، هر پیامی بفرست یا /Hafez را بزن.\n"
+                                  "ریپلای روی پیام فال = خلاصهٔ همان فال\n"
                                   "/molana — فال مولانا (دیوان شمس)\n"
                                   "بنویس «شمارش معکوس» — تا یلدا، نوروز و ۹ اسفند؛ در گروه لیست مخصوص هم دارد:\n"
                                   "  /countdown add تولد علی ۱۲ خرداد · /countdown list · /countdown del ۱ · /countdown clear\n"
@@ -921,6 +1014,8 @@ class Bot:
                                    "<code>/countdown add تولد علی ۱۲ خرداد</code>")
                     return
                 self.send_countdown(chat_id, reply_to=msg.get("message_id"), kind="private")
+                return
+            if self.reply_fal_summary(chat_id, msg, kind="private"):
                 return
             src = "molana" if (cmd in ("/molana", "/مولانا", "/مولوی")
                                or any(k in (text or "") for k in ("مولانا", "مولوی", "فال ناب"))) else "hafez"
@@ -951,6 +1046,8 @@ class Bot:
             return
         if "شمارش معکوس" in text or text.strip().lower().startswith("/countdown"):
             self.handle_countdown_group(chat_id, msg, text, sender)
+            return
+        if self.reply_fal_summary(chat_id, msg, kind="group"):
             return
         # groups / channels: fal keyword rule (see group_should_answer)
         src = self.group_should_answer(text)
