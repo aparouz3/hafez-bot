@@ -4,10 +4,22 @@
 import concurrent.futures as cf
 import json
 import os
+import re
 import time
 import urllib.request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+AI_PREFIX = re.compile(r"^هوش مصنوعی\s*[:：]\s*")
+
+
+def parse_summary(raw):
+    raw = (raw or "").strip()
+    m = AI_PREFIX.match(raw)
+    if m:
+        return raw[m.end():].strip(), True
+    return raw, False
+
+
 HDRS = {"User-Agent": "Mozilla/5.0 (molana-bot corpus fetcher)"}
 
 
@@ -27,12 +39,15 @@ def fetch_poem(item):
             text = (r.get("plainText") or "").replace("\r\n", "\n").strip()
             if not text:
                 raise ValueError("empty text")
+            summary, summary_ai = parse_summary(r.get("poemSummary"))
             return {
                 "id": pid,
                 "title": r.get("title") or title,
                 "slug": slug,
                 "text": text,
                 "url": "https://ganjoor.net" + (r.get("fullUrl") or f"/moulavi/shams/ghazalsh/{slug}"),
+                "summary": summary,
+                "summary_ai": summary_ai,
             }
         except Exception:
             if attempt == 2:

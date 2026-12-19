@@ -250,7 +250,7 @@ def fal_html(poem, source="hafez", extra=""):
     """Formatted fal text (HTML parse mode). Long poems are truncated, date/link kept."""
     text = html_esc(poem["text"])
     url = poem.get("url") or "https://ganjoor.net/hafez"
-    tafsir = (poem.get("tafsir") or "").strip()
+    summary = (poem.get("summary") or "").strip()
     if source == "molana":
         header = "🪶 <b>فال مولانا (دیوان شمس)</b>\n"
         link_label = "دیوان شمس مولانا، گنجور"
@@ -259,8 +259,12 @@ def fal_html(poem, source="hafez", extra=""):
         link_label = "دیوان حافظ، گنجور"
     head = header + f"<i>{html_esc(poem['title'])}</i>\n\n"
     tail = ""
-    if tafsir:
-        tail += f"📖 <b>تفسیر فال:</b>\n{html_esc(tafsir)}\n\n"
+    if summary:
+        if poem.get("summary_ai"):
+            summary_label = "🤖 <b>خلاصه (هوش مصنوعی):</b>"
+        else:
+            summary_label = "📝 <b>خلاصه (غیر هوش مصنوعی):</b>"
+        tail += f"{summary_label}\n{html_esc(summary)}\n\n"
     if extra:
         tail += extra + "\n"
     tail += f"🗓 <i>{jalali_today()}</i>\n"
